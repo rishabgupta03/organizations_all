@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""
+Control: AWS Organization has only trusted delegated administrators.
+
+"Trusted" is a business decision, not something an AWS API can determine on
+its own - so this script requires a trusted account allowlist to be passed
+in via --trusted-account-ids. Without it, every delegated administrator
+found is reported SKIPPED with a note that manual review against your own
+allowlist is needed; the script does not guess at trust either way.
+
+AWS Organizations is a global service - there is no region loop. One row is
+produced per delegated administrator found (or a single COMPLIANT row if
+none exist).
+"""
+
+import argparse
+import csv
+import sys
+from datetime import datetime
+
+import boto3
+from botocore.exceptions import ClientError, NoCredentialsError
+
+CONTROL_NAME = "AWS Organization Has Only Trusted Delegated Administrators"
+
+# ==================================================
+# AUTH
+# ==================================================
+def get_session(role_arn=None):
+    if role_arn:
+        base = boto3.Session()
+        sts = base.client("sts")
+        assumed = sts.assume_role(RoleArn=role_arn, RoleSessionName="control-audit")
+        creds = assumed["Credentials"]
+        return boto3.Session(
+            aws_access_key_id=creds["AccessKeyId"],
+            aws_secret_access_key=creds["SecretAccessKey"],
+            aws_session_token=creds["SessionToken"],
+        )
+    return boto3.Session()
+
+
+def get_account_id(session):
+    return session.client("sts").get_caller_identity()["Account"]
+
+
+# ==================================================
+# HELPERS
+# ==================================================
+def classify_error(e):
+    """Map a ClientError to a short, human-readable reason."""
+    code = e.response.get("Error", {}).get("Code", "Unknown")
+    reasons = {
+        "AccessDeniedException": "Access denied - insufficient IAM permissions (typically requires management account)",
+        "AccessDenied": "Access denied - insufficient IAM permissions (typically requires management account)",
+        "ThrottlingException": "Throttled by AWS API - request rate exceeded",
+        "InvalidClientTokenId": "Invalid/expired credentials",
+        "AWSOrganizationsNotInUseException": "Account is not part of any AWS Organization",
+    }
+    return code, reasons.get(code, f"AWS error ({code})")
+
+
+def get_delegated_services(org_client, account_id):
+    try:
+        resp = org_client.list_delegated_services_for_account(AccountId=account_id)
+        return [s.get("ServicePrincipal", "?") for s in resp.get("DelegatedServices", [])]
+    except ClientError:
+        return None
+
+
+def evaluate_delegated_admin(org_client, da, trusted_ids):
+    """Return (status, evidence) for one delegated administrator account."""
+    da_id = da.get("Id", "N/A")
+    da_name = da.get("Name", "N/A")
+    da_email = da.get("Email", "N/A")
+
+    services = get_delegated_services(org_client, da_id)
+    services_desc = f"delegated for: {', '.join(services)}" if services else "delegated services could not be retrieved"
+
+    if trusted_ids is None:
+        return "SKIPPED", (
+            f"Delegated administrator '{da_name}' ({da_id}, {da_email}) found ({services_desc}) - "
+            f"no trusted account allowlist provided via --trusted-account-ids, cannot auto-verify trust"
+        )
+
+    if da_id in trusted_ids:
+        return "COMPLIANT", f"Delegated administrator '{da_name}' ({da_id}) is on the trusted allowlist ({services_desc})"
+
+    return "NON_COMPLIANT", (
+        f"Delegated administrator '{da_name}' ({da_id}, {da_email}) is NOT on the trusted allowlist "
+        f"({services_desc}) - untrusted/unexpected delegated administrator"
+    )
+
+
+# ==================================================
+# CONTROL LOGIC
+# ==================================================
+def check_control(session, account_id, trusted_ids):
+    results = []
+    total_checked = 0
+    compliant = 0
+    non_compliant = 0
+    skipped = 0
+
+    org_client = session.client("organizations", region_name="us-east-1")  # global service, single endpoint
+
+    try:
+        delegated_admins = []
+        for page in org_client.get_paginator("list_delegated_administrators").paginate():
+            delegated_admins.extend(page.get("DelegatedAdministrators", []))
+    except ClientError as e:
+        _, reason = classify_error(e)
+        results.append({"Region": "GLOBAL", "ResourceId": "N/A", "Status": "SKIPPED", "Evidence": f"Could not list delegated administrators: {reason}"})
+        return results, 0, 0, 0, 1
+    except NoCredentialsError:
+        results.append({"Region": "GLOBAL", "ResourceId": "N/A", "Status": "SKIPPED", "Evidence": "No valid credentials available"})
+        return results, 0, 0, 0, 1
+
+    if not delegated_admins:
+        results.append({
+            "Region": "GLOBAL", "ResourceId": "N/A", "Status": "COMPLIANT",
+            "Evidence": "No delegated administrators registered in the organization - nothing to review",
+        })
+        return results, 1, 1, 0, 0
+
+    for da in delegated_admins:
+        total_checked += 1
+        da_id = da.get("Id", "N/A")
+
+        try:
+            status, evidence = evaluate_delegated_admin(org_client, da, trusted_ids)
+            if status == "COMPLIANT":
+                compliant += 1
+            elif status == "NON_COMPLIANT":
+                non_compliant += 1
+            else:
+                skipped += 1
+        except Exception as e:
+            status = "SKIPPED"
+            evidence = f"Could not evaluate delegated administrator: {e}"
+            skipped += 1
+
+        results.append({"Region": "GLOBAL", "ResourceId": da_id, "Status": status, "Evidence": evidence})
+
+    return results, total_checked, compliant, non_compliant, skipped
+
+
+# ==================================================
+# CSV
+# ==================================================
+def write_csv(results, account_id):
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"org_trusted_delegated_admins_{account_id}_{timestamp}.csv"
+    with open(filename, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["Account", "Region", "ResourceId", "Status", "Evidence"])
+        writer.writeheader()
+        for row in results:
+            writer.writerow({"Account": account_id, **row})
+    return filename
+
+
+# ==================================================
+# MAIN
+# ==================================================
+def main():
+    parser = argparse.ArgumentParser(description=CONTROL_NAME)
+    parser.add_argument("-R", "--role-arn", help="IAM role ARN to assume", default=None)
+    parser.add_argument(
+        "--trusted-account-ids",
+        help="Comma-separated list of AWS account IDs that are approved to be delegated administrators. "
+             "If omitted, delegated administrators found are reported as needing manual review.",
+        default=None,
+    )
+    args = parser.parse_args()
+    trusted_ids = set(x.strip() for x in args.trusted_account_ids.split(",") if x.strip()) if args.trusted_account_ids else None
+
+    try:
+        session = get_session(args.role_arn)
+        account_id = get_account_id(session)
+    except (ClientError, NoCredentialsError) as e:
+        print(f"FATAL: Could not establish session/credentials - {e}")
+        sys.exit(1)
+
+    print("=" * 60)
+    print(f"CONTROL: {CONTROL_NAME}")
+    print(f"ACCOUNT: {account_id}")
+    print("=" * 60)
+    print("\nAWS Organizations is a global service - checking delegated administrators directly (no region scan needed)")
+    if trusted_ids is None:
+        print("NOTE: no --trusted-account-ids provided - findings will be reported as SKIPPED pending manual review\n")
+    else:
+        print(f"Trusted allowlist: {', '.join(sorted(trusted_ids))}\n")
+
+    results, total_checked, compliant, non_compliant, skipped = check_control(session, account_id, trusted_ids)
+
+    overall = "COMPLIANT" if non_compliant == 0 else "NON_COMPLIANT"
+    csv_file = write_csv(results, account_id)
+
+    print("\n" + "=" * 60)
+    print("SUMMARY")
+    print("=" * 60)
+    print(f"Control       : {CONTROL_NAME}")
+    print(f"Account       : {account_id}")
+    print(f"Total Checked : {total_checked}")
+    print(f"Compliant     : {compliant}")
+    print(f"Non-Compliant : {non_compliant}")
+    print(f"Skipped       : {skipped}")
+    print(f"Overall       : {overall}")
+    print(f"CSV Report    : {csv_file}")
+    print("=" * 60)
+
+
+if __name__ == "__main__":
+    main()
