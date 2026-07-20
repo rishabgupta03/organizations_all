@@ -3,10 +3,15 @@
 Control: AWS Organization has only trusted delegated administrators.
 
 "Trusted" is a business decision, not something an AWS API can determine on
-its own - so this script requires a trusted account allowlist to be passed
-in via --trusted-account-ids. Without it, every delegated administrator
-found is reported SKIPPED with a note that manual review against your own
-allowlist is needed; the script does not guess at trust either way.
+its own - so this script requires a trusted account allowlist. That allowlist
+can come from any of (checked in this order of precedence):
+  1. --trusted-account-ids   (comma-separated IDs on the CLI)
+  2. --trusted-accounts-file (path to a file, one account ID per line, '#' comments allowed)
+  3. TRUSTED_DELEGATED_ADMIN_IDS environment variable (comma-separated IDs)
+
+If none of these are provided, every delegated administrator found is
+reported SKIPPED with a note that manual review against your own allowlist
+is needed; the script does not guess at trust either way.
 
 AWS Organizations is a global service - there is no region loop. One row is
 produced per delegated administrator found (or a single COMPLIANT row if
@@ -15,6 +20,7 @@ none exist).
 
 import argparse
 import csv
+import os
 import sys
 from datetime import datetime
 
@@ -45,6 +51,46 @@ def get_account_id(session):
 
 
 # ==================================================
+# TRUSTED ALLOWLIST RESOLUTION
+# ==================================================
+def load_trusted_ids(cli_arg, file_arg, env_var="TRUSTED_DELEGATED_ADMIN_IDS"):
+    """
+    Resolve the trusted-account allowlist with clear precedence:
+      1. --trusted-account-ids (CLI)
+      2. --trusted-accounts-file (file, one ID per line, '#' comments allowed)
+      3. TRUSTED_DELEGATED_ADMIN_IDS environment variable
+    Returns (trusted_ids_set_or_None, source_description).
+    """
+    if cli_arg:
+        ids = {x.strip() for x in cli_arg.split(",") if x.strip()}
+        return ids, "--trusted-account-ids (CLI)"
+
+    if file_arg:
+        try:
+            with open(file_arg, "r") as f:
+                ids = {
+                    line.strip()
+                    for line in f
+                    if line.strip() and not line.strip().startswith("#")
+                }
+            if not ids:
+                print(f"WARNING: --trusted-accounts-file '{file_arg}' contained no account IDs")
+                return None, None
+            return ids, f"--trusted-accounts-file ({file_arg})"
+        except OSError as e:
+            print(f"FATAL: Could not read --trusted-accounts-file '{file_arg}': {e}")
+            sys.exit(1)
+
+    env_val = os.environ.get(env_var)
+    if env_val:
+        ids = {x.strip() for x in env_val.split(",") if x.strip()}
+        if ids:
+            return ids, f"{env_var} environment variable"
+
+    return None, None
+
+
+# ==================================================
 # HELPERS
 # ==================================================
 def classify_error(e):
@@ -61,11 +107,17 @@ def classify_error(e):
 
 
 def get_delegated_services(org_client, account_id):
+    """
+    Returns (services_list_or_None, error_reason_or_None).
+    On failure, the caller gets a real reason instead of a generic
+    "could not be retrieved" message.
+    """
     try:
         resp = org_client.list_delegated_services_for_account(AccountId=account_id)
-        return [s.get("ServicePrincipal", "?") for s in resp.get("DelegatedServices", [])]
-    except ClientError:
-        return None
+        return [s.get("ServicePrincipal", "?") for s in resp.get("DelegatedServices", [])], None
+    except ClientError as e:
+        _, reason = classify_error(e)
+        return None, reason
 
 
 def evaluate_delegated_admin(org_client, da, trusted_ids):
@@ -74,13 +126,17 @@ def evaluate_delegated_admin(org_client, da, trusted_ids):
     da_name = da.get("Name", "N/A")
     da_email = da.get("Email", "N/A")
 
-    services = get_delegated_services(org_client, da_id)
-    services_desc = f"delegated for: {', '.join(services)}" if services else "delegated services could not be retrieved"
+    services, services_error = get_delegated_services(org_client, da_id)
+    if services is not None:
+        services_desc = f"delegated for: {', '.join(services)}" if services else "no delegated services returned"
+    else:
+        services_desc = f"delegated services could not be retrieved ({services_error})"
 
     if trusted_ids is None:
         return "SKIPPED", (
             f"Delegated administrator '{da_name}' ({da_id}, {da_email}) found ({services_desc}) - "
-            f"no trusted account allowlist provided via --trusted-account-ids, cannot auto-verify trust"
+            f"no trusted account allowlist provided (via --trusted-account-ids, "
+            f"--trusted-accounts-file, or TRUSTED_DELEGATED_ADMIN_IDS), cannot auto-verify trust"
         )
 
     if da_id in trusted_ids:
@@ -168,11 +224,19 @@ def main():
     parser.add_argument(
         "--trusted-account-ids",
         help="Comma-separated list of AWS account IDs that are approved to be delegated administrators. "
-             "If omitted, delegated administrators found are reported as needing manual review.",
+             "Highest precedence. If omitted, falls back to --trusted-accounts-file, then the "
+             "TRUSTED_DELEGATED_ADMIN_IDS environment variable, then manual-review (SKIPPED).",
+        default=None,
+    )
+    parser.add_argument(
+        "--trusted-accounts-file",
+        help="Path to a file containing one trusted AWS account ID per line ('#' lines are comments). "
+             "Used if --trusted-account-ids is not passed.",
         default=None,
     )
     args = parser.parse_args()
-    trusted_ids = set(x.strip() for x in args.trusted_account_ids.split(",") if x.strip()) if args.trusted_account_ids else None
+
+    trusted_ids, source = load_trusted_ids(args.trusted_account_ids, args.trusted_accounts_file)
 
     try:
         session = get_session(args.role_arn)
@@ -187,9 +251,12 @@ def main():
     print("=" * 60)
     print("\nAWS Organizations is a global service - checking delegated administrators directly (no region scan needed)")
     if trusted_ids is None:
-        print("NOTE: no --trusted-account-ids provided - findings will be reported as SKIPPED pending manual review\n")
+        print("NOTE: no trusted account allowlist resolved (checked --trusted-account-ids, "
+              "--trusted-accounts-file, TRUSTED_DELEGATED_ADMIN_IDS env var) - "
+              "findings will be reported as SKIPPED pending manual review\n")
     else:
-        print(f"Trusted allowlist: {', '.join(sorted(trusted_ids))}\n")
+        print(f"Trusted allowlist source : {source}")
+        print(f"Trusted allowlist        : {', '.join(sorted(trusted_ids))}\n")
 
     results, total_checked, compliant, non_compliant, skipped = check_control(session, account_id, trusted_ids)
 
