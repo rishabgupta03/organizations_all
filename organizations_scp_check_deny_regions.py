@@ -19,8 +19,9 @@ Evaluation steps:
      type for the org.
   2. list_policies(Filter="SERVICE_CONTROL_POLICY") - find every SCP in
      the org.
-  3. list_targets_for_policy(PolicyId) - only SCPs attached directly to
-     the ROOT are treated as org-wide here.
+  3. list_targets_for_policy(PolicyId) - for each SCP, find every target
+     it is attached to (Root, any OU, or any account). Prowler-aligned
+     mode: ANY attachment target counts, not just Root.
   4. describe_policy(PolicyId) - parse Statement entries for one with:
        Effect == "Deny"
        Condition using a negative-match operator (StringNotEquals,
@@ -28,16 +29,19 @@ Evaluation steps:
        on "aws:RequestedRegion"
      The allowed region list is read directly from that condition value.
 
-CAVEAT (scope, not a bug): this only recognizes the conventional
-Deny + aws:RequestedRegion pattern, and only checks SCPs attached
-directly to Root. An org that enforces region restriction through
-per-OU SCPs (rather than one Root-level SCP), or through a more complex
-condition structure, will not be recognized as compliant by this script
-even if the restriction is functionally in place. A manual review of
-actual SCP content is recommended to confirm the assumption holds.
+CAVEAT (scope, not a bug): this recognizes the conventional
+Deny + aws:RequestedRegion pattern on ANY attached SCP, anywhere in the
+org (Root, OU, or account level) - matching Prowler's behavior. This
+is a looser definition of "compliant" than requiring Root-level
+enforcement: if the matching SCP is only attached to a single OU or
+account, other parts of the org outside that OU/account are NOT
+actually region-restricted, even though this control will report
+COMPLIANT. A manual review of actual SCP attachment scope is
+recommended if org-wide guarantee (not just "an SCP exists somewhere")
+is required.
 
 Compliant     -> policy type enabled, a region-restricting Deny SCP is
-                  attached to Root
+                  attached anywhere in the org (Root, OU, or account)
 Non-compliant -> any of the above conditions is not met
 Skipped       -> not called from the management account / delegated
                   admin, org not in use, or another API failure
@@ -144,10 +148,39 @@ def find_region_restriction_statement(content: dict):
     return None
 
 
+def describe_target(client, target_id: str, root_id: str) -> str:
+    """
+    Best-effort human-readable label for a policy target: Root, OU, or
+    Account. Falls back to the raw ID if a lookup fails.
+    """
+    if target_id == root_id:
+        return f"Root ({target_id})"
+
+    try:
+        acct = client.describe_account(AccountId=target_id)
+        name = acct.get("Account", {}).get("Name", target_id)
+        return f"Account '{name}' ({target_id})"
+    except ClientError:
+        pass
+
+    try:
+        ou = client.describe_organizational_unit(OrganizationalUnitId=target_id)
+        name = ou.get("OrganizationalUnit", {}).get("Name", target_id)
+        return f"OU '{name}' ({target_id})"
+    except ClientError:
+        pass
+
+    return target_id
+
+
 def evaluate_organization(client):
     """
     Returns (status, evidence) for the organization's region-restriction
     posture as a whole.
+
+    Prowler-aligned mode: a region-restricting Deny SCP counts as
+    compliant if it is attached ANYWHERE in the org (Root, any OU, or
+    any account) - not only if attached directly to Root.
     """
     try:
         roots = client.list_roots().get("Roots", [])
@@ -189,15 +222,7 @@ def evaluate_organization(client):
     for policy in policies:
         policy_id = policy.get("Id", "N/A")
 
-        try:
-            targets = client.list_targets_for_policy(PolicyId=policy_id).get("Targets", [])
-        except ClientError:
-            continue  # try the next policy rather than failing the whole evaluation
-
-        attached_to_root = any(t.get("TargetId") == root_id for t in targets)
-        if not attached_to_root:
-            continue
-
+        # Does this SCP have the region-restricting Deny pattern at all?
         try:
             described = client.describe_policy(PolicyId=policy_id)
             content = json.loads(described["Policy"]["Content"])
@@ -205,17 +230,38 @@ def evaluate_organization(client):
             continue
 
         allowed_regions = find_region_restriction_statement(content)
-        if allowed_regions:
-            return (
-                "COMPLIANT",
-                f"SCP '{policy.get('Name', policy_id)}' is attached to Root and "
-                f"denies operations outside allowed regions: {', '.join(allowed_regions)}"
-            )
+        if not allowed_regions:
+            continue
+
+        # It matches the pattern - now confirm it's attached SOMEWHERE
+        # (Root, OU, or account). This is the Prowler-aligned relaxation:
+        # we no longer require the target to be Root specifically.
+        try:
+            targets = client.list_targets_for_policy(PolicyId=policy_id).get("Targets", [])
+        except ClientError:
+            continue
+
+        if not targets:
+            # Matches the pattern but isn't attached anywhere - not enforced.
+            continue
+
+        target_labels = [
+            describe_target(client, t.get("TargetId", "N/A"), root_id)
+            for t in targets
+        ]
+
+        return (
+            "COMPLIANT",
+            f"SCP '{policy.get('Name', policy_id)}' is attached to "
+            f"{', '.join(target_labels)} and denies operations outside "
+            f"allowed regions: {', '.join(allowed_regions)}"
+        )
 
     return (
         "NON_COMPLIANT",
-        f"{len(policies)} SCP(s) exist, but none attached to Root contain a "
-        f"Deny statement restricting aws:RequestedRegion"
+        f"{len(policies)} SCP(s) exist, but none (at any attachment "
+        f"target) contain an attached Deny statement restricting "
+        f"aws:RequestedRegion"
     )
 
 
