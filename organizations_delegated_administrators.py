@@ -2,16 +2,28 @@
 """
 Control: AWS Organization has only trusted delegated administrators.
 
-"Trusted" is a business decision, not something an AWS API can determine on
-its own - so this script requires a trusted account allowlist. That allowlist
-can come from any of (checked in this order of precedence):
+Prowler-aligned mode:
+  Prowler does not use a customer-supplied trust allowlist for this check.
+  Its default posture is "zero trust by default" - ANY delegated
+  administrator registered in the organization is flagged NON_COMPLIANT,
+  because delegated admin is inherently a broad, org-wide grant of trust
+  that should be explicitly reviewed/justified, not assumed safe.
+
+  This script keeps the allowlist mechanism (still useful for real
+  environments where you know which accounts SHOULD be delegated admins),
+  but changes the "no allowlist provided" behavior to match Prowler:
+
+    - If a trusted allowlist IS provided (CLI / file / env var):
+        account in allowlist      -> COMPLIANT
+        account NOT in allowlist  -> NON_COMPLIANT
+    - If NO trusted allowlist is provided (Prowler-aligned default):
+        ANY delegated administrator found -> NON_COMPLIANT
+        (previously this was SKIPPED pending manual review)
+
+That allowlist can come from any of (checked in this order of precedence):
   1. --trusted-account-ids   (comma-separated IDs on the CLI)
   2. --trusted-accounts-file (path to a file, one account ID per line, '#' comments allowed)
   3. TRUSTED_DELEGATED_ADMIN_IDS environment variable (comma-separated IDs)
-
-If none of these are provided, every delegated administrator found is
-reported SKIPPED with a note that manual review against your own allowlist
-is needed; the script does not guess at trust either way.
 
 AWS Organizations is a global service - there is no region loop. One row is
 produced per delegated administrator found (or a single COMPLIANT row if
@@ -60,6 +72,10 @@ def load_trusted_ids(cli_arg, file_arg, env_var="TRUSTED_DELEGATED_ADMIN_IDS"):
       2. --trusted-accounts-file (file, one ID per line, '#' comments allowed)
       3. TRUSTED_DELEGATED_ADMIN_IDS environment variable
     Returns (trusted_ids_set_or_None, source_description).
+
+    None means "no allowlist available" - in Prowler-aligned mode this
+    triggers a default-deny (NON_COMPLIANT) for any delegated admin found,
+    rather than SKIPPED.
     """
     if cli_arg:
         ids = {x.strip() for x in cli_arg.split(",") if x.strip()}
@@ -121,7 +137,14 @@ def get_delegated_services(org_client, account_id):
 
 
 def evaluate_delegated_admin(org_client, da, trusted_ids):
-    """Return (status, evidence) for one delegated administrator account."""
+    """
+    Return (status, evidence) for one delegated administrator account.
+
+    Prowler-aligned mode: when trusted_ids is None (no allowlist supplied),
+    default to NON_COMPLIANT for any delegated administrator found, instead
+    of SKIPPED - matching Prowler's zero-trust-by-default posture for this
+    control.
+    """
     da_id = da.get("Id", "N/A")
     da_name = da.get("Name", "N/A")
     da_email = da.get("Email", "N/A")
@@ -133,10 +156,13 @@ def evaluate_delegated_admin(org_client, da, trusted_ids):
         services_desc = f"delegated services could not be retrieved ({services_error})"
 
     if trusted_ids is None:
-        return "SKIPPED", (
+        # Prowler-aligned default-deny: no allowlist means every delegated
+        # admin is treated as untrusted/unexpected until proven otherwise.
+        return "NON_COMPLIANT", (
             f"Delegated administrator '{da_name}' ({da_id}, {da_email}) found ({services_desc}) - "
-            f"no trusted account allowlist provided (via --trusted-account-ids, "
-            f"--trusted-accounts-file, or TRUSTED_DELEGATED_ADMIN_IDS), cannot auto-verify trust"
+            f"no trusted account allowlist provided, so this delegated administrator is treated as "
+            f"untrusted by default (Prowler-aligned posture). Supply --trusted-account-ids, "
+            f"--trusted-accounts-file, or TRUSTED_DELEGATED_ADMIN_IDS to allow specific accounts."
         )
 
     if da_id in trusted_ids:
@@ -225,7 +251,8 @@ def main():
         "--trusted-account-ids",
         help="Comma-separated list of AWS account IDs that are approved to be delegated administrators. "
              "Highest precedence. If omitted, falls back to --trusted-accounts-file, then the "
-             "TRUSTED_DELEGATED_ADMIN_IDS environment variable, then manual-review (SKIPPED).",
+             "TRUSTED_DELEGATED_ADMIN_IDS environment variable, then Prowler-aligned default-deny "
+             "(any delegated admin found is NON_COMPLIANT).",
         default=None,
     )
     parser.add_argument(
@@ -253,7 +280,8 @@ def main():
     if trusted_ids is None:
         print("NOTE: no trusted account allowlist resolved (checked --trusted-account-ids, "
               "--trusted-accounts-file, TRUSTED_DELEGATED_ADMIN_IDS env var) - "
-              "findings will be reported as SKIPPED pending manual review\n")
+              "Prowler-aligned default-deny in effect: any delegated administrator found will be "
+              "reported NON_COMPLIANT\n")
     else:
         print(f"Trusted allowlist source : {source}")
         print(f"Trusted allowlist        : {', '.join(sorted(trusted_ids))}\n")
